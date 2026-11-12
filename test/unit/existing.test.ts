@@ -1,6 +1,6 @@
 /**
  * [INPUT]: github/existing 的 parseGitRemote，core 的 Engine
- * [OUTPUT]: 认出已有备份的测试：各种 .git/config 写法、接上已有仓库时一篇不重传
+ * [OUTPUT]: 认出已有备份的测试：各种 .git/config 写法、接上已有仓库时一篇不重传、手机上没有 .git 时按标签认出、打标签
  * [POS]: 单测，对应老板 2026-10-29 拍板的「用户已有仓库就接着用」
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -9,7 +9,7 @@ import { Engine } from "../../src/core/engine";
 import { SyncLog } from "../../src/core/log";
 import { emptyState } from "../../src/core/types";
 import { GitHubApi } from "../../src/github/api";
-import { findExisting, parseGitRemote } from "../../src/github/existing";
+import { findExisting, markBackup, parseGitRemote, TOPIC } from "../../src/github/existing";
 import { MemLocal, MemRemote } from "./fakes";
 
 const cfg = (url: string, name = "origin") => `[core]\n\tbare = false\n[remote "${name}"]\n\turl = ${url}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n`;
@@ -84,5 +84,94 @@ describe("findExisting", () => {
     };
     const r = await findExisting(api(ok), conf);
     expect(r?.kind).toBe("ok");
+  });
+
+  const repo = (full: string, extra: Record<string, unknown> = {}) => ({ full_name: full, private: true, default_branch: "main", permissions: { push: true }, topics: [], ...extra });
+  const LIST = "/user/repos?sort=pushed&per_page=100&page=1";
+
+  it("手机上没有 .git：认出别的设备打过标签的仓库", async () => {
+    const r = await findExisting(
+      api({
+        [LIST]: { status: 200, body: [repo("algatross/obsidian-notes-backup"), repo("algatross/obsidian-backup", { topics: [TOPIC] })] },
+        "/repos/algatross/obsidian-backup/git/ref/heads/main": { status: 200, body: { object: { sha: "83b4791" } } },
+      }),
+      null,
+    );
+    expect(r?.kind).toBe("ok");
+    expect(r?.kind === "ok" && [r.full, r.from]).toEqual(["algatross/obsidian-backup", "mark"]);
+  });
+  it(".git 记着的仓库排在标签前面", async () => {
+    const r = await findExisting(
+      api({
+        "/repos/haoran-product/haoran-vault": { status: 200, body: repo("haoran-product/haoran-vault") },
+        "/repos/haoran-product/haoran-vault/git/ref/heads/main": { status: 200, body: { object: { sha: "abc" } } },
+        [LIST]: { status: 200, body: [repo("a/other", { topics: [TOPIC] })] },
+      }),
+      conf,
+    );
+    expect(r?.kind === "ok" && [r.full, r.from]).toEqual(["haoran-product/haoran-vault", "git"]);
+  });
+  it("打了标签但公开或只读的不接；没有打标签的仓库不认", async () => {
+    const r = await findExisting(
+      api({ [LIST]: { status: 200, body: [repo("a/pub", { private: false, topics: [TOPIC] }), repo("a/ro", { permissions: { push: false }, topics: [TOPIC] }), repo("a/plain")] } }),
+      null,
+    );
+    expect(r).toBeNull();
+  });
+  it("翻到第二页才有标签也找得到；一页不满就不再翻", async () => {
+    const full = Array.from({ length: 100 }, (_, i) => repo(`a/r${i}`));
+    const seen: string[] = [];
+    const routes: Record<string, { status: number; body: unknown }> = {
+      [LIST]: { status: 200, body: full },
+      "/user/repos?sort=pushed&per_page=100&page=2": { status: 200, body: [repo("a/notes", { topics: [TOPIC] })] },
+      "/repos/a/notes/git/ref/heads/main": { status: 200, body: { object: { sha: "s" } } },
+    };
+    const a = new GitHubApi(async (req) => {
+      const path = req.url.replace("https://api.github.com", "");
+      seen.push(path);
+      const r = routes[path] ?? { status: 404, body: { message: "Not Found" } };
+      const text = JSON.stringify(r.body);
+      return { status: r.status, text, arrayBuffer: new TextEncoder().encode(text).buffer as ArrayBuffer };
+    }, "t");
+    const r = await findExisting(a, null);
+    expect(r?.kind === "ok" && r.full).toBe("a/notes");
+    expect(seen.filter((p) => p.startsWith("/user/repos")).length).toBe(2);
+  });
+});
+
+describe("markBackup", () => {
+  const recorder = (routes: Record<string, { status: number; body: unknown }>) => {
+    const calls: { method: string; path: string; body?: string }[] = [];
+    const a = new GitHubApi(async (req) => {
+      const path = req.url.replace("https://api.github.com", "");
+      calls.push({ method: req.method, path, body: req.body });
+      const r = routes[`${req.method} ${path}`] ?? { status: 404, body: { message: "Not Found" } };
+      const text = JSON.stringify(r.body);
+      return { status: r.status, text, arrayBuffer: new TextEncoder().encode(text).buffer as ArrayBuffer };
+    }, "t");
+    return { a, calls };
+  };
+  it("加上标签，原有标签留着", async () => {
+    const { a, calls } = recorder({
+      "GET /repos/u/obsidian-backup/topics": { status: 200, body: { names: ["notes"] } },
+      "PUT /repos/u/obsidian-backup/topics": { status: 200, body: { names: ["notes", TOPIC] } },
+    });
+    expect(await markBackup(a, "u", "obsidian-backup")).toBe(true);
+    expect(JSON.parse(calls.find((c) => c.method === "PUT")?.body ?? "{}")).toEqual({ names: ["notes", TOPIC] });
+  });
+  it("已经有标签不再写；插件自己建的那份不打，一个请求都不发", async () => {
+    const { a, calls } = recorder({ "GET /repos/u/obsidian-backup/topics": { status: 200, body: { names: [TOPIC] } } });
+    expect(await markBackup(a, "u", "obsidian-backup")).toBe(true);
+    expect(calls.map((c) => c.method)).toEqual(["GET"]);
+    const b = recorder({});
+    expect(await markBackup(b.a, "u", "obsidian-notes-backup")).toBe(true);
+    expect(b.calls).toEqual([]);
+  });
+  it("打不上(没有管理权限)不报错，返回 false", async () => {
+    const { a } = recorder({
+      "GET /repos/org/notes/topics": { status: 200, body: { names: [] } },
+      "PUT /repos/org/notes/topics": { status: 403, body: { message: "Must have admin rights to Repository." } },
+    });
+    expect(await markBackup(a, "org", "notes")).toBe(false);
   });
 });

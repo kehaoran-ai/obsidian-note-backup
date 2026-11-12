@@ -1,6 +1,6 @@
 /**
  * [INPUT]: github 的设备码登录与备份查找，插件本体的 connect / syncNow
- * [OUTPUT]: LoginModal 登录四步：有没有账号 → 带着注册 → 填码 → 已连上(第一次备份 / 找到你的备份并取回 / 认出笔记库原来的备份接着用 / 原来的备份在组织里被挡时带去批准)
+ * [OUTPUT]: LoginModal 登录四步：有没有账号 → 带着注册 → 填码 → 已连上(第一次备份 / 找到你的备份并取回 / 认出原来的备份接着用(笔记库 .git 记着的，或别的设备接上过、打了标签的) / 原来的备份在组织里被挡时带去批准)
  * [POS]: 设计稿第 1 屏。先分人再给码：没账号的先注册，注册好才要码，码不会在注册时过期；码过期自动换新
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -186,7 +186,7 @@ export class LoginModal extends Modal {
     try {
       const api = new GitHubApi(http, token);
       const login = await whoami(api);
-      /* 笔记库里记着原来的备份(用过 Obsidian Git 之类的)：接着用它，不另建 */
+      /* 笔记库里记着原来的备份(用过 Obsidian Git 之类的)，或别的设备接上过、打了标签的：接着用它，不另建 */
       const existing = await findExisting(api, await this.plugin.readGitConfig());
       if (existing?.kind === "ok") return this.existing(token, login, existing);
       if (existing?.kind === "blocked") return this.blocked(token, login, existing);
@@ -276,7 +276,13 @@ export class LoginModal extends Modal {
     el.empty();
     this.badge(el, "check", "is-ok");
     el.createEl("h3", { text: "找到你已有的备份" });
-    el.createEl("p", { cls: "nb-sub", text: "这个笔记库原来就备份在你的 GitHub 里。接着用它，不另建一份，原来的历史都留着。" });
+    el.createEl("p", {
+      cls: "nb-sub",
+      text:
+        ex.from === "mark"
+          ? "你在别的设备上接上过这份备份。接着用它，几台设备就是同一份笔记，原来的历史都留着。"
+          : "这个笔记库原来就备份在你的 GitHub 里。接着用它，不另建一份，原来的历史都留着。",
+    });
     const card = el.createDiv({ cls: "nb-found" });
     svgIcon(card.createSpan({ cls: "nb-badge" }), "cloud");
     const t = card.createDiv();

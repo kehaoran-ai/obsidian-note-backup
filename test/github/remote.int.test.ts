@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 环境变量 NB_TEST_TOKEN(跑之前从 `gh auth token` 临时取，不落盘)、NB_TEST_REPO(默认 note-backup-test-p193)
- * [OUTPUT]: 对真 GitHub 的集成测试：建私有备份、第一次备份、第二台设备取回、冲突、读到旧分支头不写、读回记录
+ * [OUTPUT]: 对真 GitHub 的集成测试：建私有备份、第一次备份、第二台设备取回、冲突、读到旧分支头不写、读回记录；打标签后没有 .git 也认得出
  * [POS]: 证明 github/remote 对真接口可用；只写私有测试仓库，不碰正式备份
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -11,7 +11,7 @@ import { SyncLog } from "../../src/core/log";
 import { emptyState, type Who } from "../../src/core/types";
 import { GitHubApi, type Http } from "../../src/github/api";
 import { whoami } from "../../src/github/auth";
-import { findExisting } from "../../src/github/existing";
+import { findExisting, markBackup, TOPIC } from "../../src/github/existing";
 import { describeBackup, openBackup } from "../../src/github/remote";
 import { MemLocal } from "../unit/fakes";
 
@@ -106,5 +106,21 @@ describe.skipIf(!token)("真 GitHub", () => {
     expect(r4.clashes).toEqual([]);
     /* 不是自己能写的仓库不认 */
     expect(await findExisting(api, `[remote "origin"]\n\turl = https://github.com/torvalds/linux.git\n`)).toBeNull();
+  });
+
+  it("打标签后，没有 .git 的设备按标签认出同一份；测完把标签摘掉", { timeout: 60_000 }, async () => {
+    const api = new GitHubApi(http, token as string);
+    const owner = await whoami(api);
+    await openBackup(api, owner, repoName);
+    const before = await api.json<{ names: string[] }>("GET", `/repos/${owner}/${repoName}/topics`);
+    try {
+      expect(await markBackup(api, owner, repoName)).toBe(true);
+      const after = await api.json<{ names: string[] }>("GET", `/repos/${owner}/${repoName}/topics`);
+      expect(after?.names).toContain(TOPIC);
+      const r = await findExisting(api, null);
+      expect(r?.kind === "ok" && [r.full, r.from]).toEqual([`${owner}/${repoName}`, "mark"]);
+    } finally {
+      await api.json("PUT", `/repos/${owner}/${repoName}/topics`, { names: before?.names ?? [] });
+    }
   });
 });

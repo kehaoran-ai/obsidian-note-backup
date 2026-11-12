@@ -1,8 +1,8 @@
 /**
  * [INPUT]: bytes 的指纹与文本判定，types 的 LocalStore / RemoteStore / SyncState，merge 的三方合并，log 的同步记录，summary 的改动文案
- * [OUTPUT]: Engine(sync 一次完整的备份 + 取回，pending 还没备份的篇)；EngineDeps、SyncResult、Progress 形状；Stopped 暂停信号；MAX_SIZE 单篇上限；keepPath 路径过滤
+ * [OUTPUT]: Engine(sync 一次完整的备份 + 取回，pending 还没备份的篇)；EngineDeps、SyncResult、Progress 形状；Stopped 暂停信号；BadDownload 取回内容和云端指纹对不上；MAX_SIZE 单篇上限；keepPath 路径过滤
  * [POS]: core 的心脏。只认「本地、云端、上次两边都认可的版本」三份指纹，不依赖 Obsidian 和 GitHub 的具体实现，可单测。
- *        外部进程(AI 会话、git)随时在写：同一时间只跑一轮；读到旧的分支头整轮不写；写回前直读磁盘核对，变了就留到下一轮
+ *        外部进程(AI 会话、git)随时在写：同一时间只跑一轮；读到旧的分支头整轮不写；写回前直读磁盘核对，变了就留到下一轮；取回的内容先核指纹，对不上报错不写
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { asText, gitBlobSha, utf8 } from "./bytes";
@@ -60,6 +60,13 @@ export interface Progress {
   phase: "scan" | "up" | "down";
   done: number;
   total: number;
+}
+
+/** 取回的内容和云端指纹对不上：网络层把内容弄丢或弄坏了，不写 */
+export class BadDownload extends Error {
+  constructor(public path: string, public bytes: number) {
+    super(`取回「${path}」时收到的内容不完整(收到 ${bytes} 字节)，这一篇没写，下次自动再取`);
+  }
 }
 
 /** 用户点了暂停：已经生效的段留着，剩下的下次接着传 */
@@ -431,6 +438,11 @@ export class Engine {
         return;
       }
       const data = w.data ?? (await remote.readBlob(w.sha as string));
+      /*
+       * 取回的内容先核指纹再写：网络层把内容弄丢、弄坏时(收到空的、收到错误文字)，写进去就成了空笔记，
+       * 下次一改还会把空的备份上去盖掉云端。对不上就报错停下，一篇都不写坏(P-332：iPhone 取回只见文件夹)
+       */
+      if (!w.data && (await gitBlobSha(data)) !== w.sha) throw new BadDownload(w.path, data.byteLength);
       await local.write(w.path, data);
       /* 取回的内容指纹就是云端那个，不用再算 */
       const sha = w.sha ?? (await gitBlobSha(data));

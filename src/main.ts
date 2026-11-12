@@ -1,6 +1,6 @@
 /**
  * [INPUT]: core 引擎与记录，github 的登录与云端，obsidian 层的笔记库与归属判定，ui 的四屏
- * [OUTPUT]: NoteBackupPlugin 插件本体：存取状态、连上 GitHub、自动备份与取回的调度、状态汇总给界面；Status 界面状态形状
+ * [OUTPUT]: NoteBackupPlugin 插件本体：存取状态、连上 GitHub、自动备份与取回的调度、同步成功后给接上的原有仓库打一次标签、状态汇总给界面；Status 界面状态形状
  * [POS]: 项目入口与总调度。用户只做一步(登录 GitHub)，其余全自动都从这里发起
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
@@ -11,6 +11,7 @@ import { makeIgnore } from "./core/ignore";
 import { SyncLog } from "./core/log";
 import { emptyState, type Clash, type SyncState, type Who } from "./core/types";
 import { AuthError, GitHubApi, NetError } from "./github/api";
+import { markBackup } from "./github/existing";
 import { GitHubRemote } from "./github/remote";
 import { http } from "./obsidian/http";
 import { VaultStore } from "./obsidian/vault-store";
@@ -27,7 +28,8 @@ interface Settings {
   device: string;
   /** 用户点了暂停：不自动备份，直到点「继续备份」 */
   paused?: boolean;
-  account: { login: string; owner: string; repo: string; branch: string } | null;
+  /** marked：接上的原有仓库已打过标签(手机靠它认出同一份)，打上了就不再问 GitHub */
+  account: { login: string; owner: string; repo: string; branch: string; marked?: boolean } | null;
 }
 
 /** 界面上的状态：四种(好了、在跑、两边都改了、没网)，外加还没开启和出错 */
@@ -226,6 +228,7 @@ export default class NoteBackupPlugin extends Plugin {
     this.setToken(token);
     const same = this.settings.account?.owner === remote.owner && this.settings.account?.repo === remote.repo;
     this.settings.account = { login, owner: remote.owner, repo: remote.repo, branch: remote.branch };
+    this.markTried = false;
     if (!same) {
       /* 换了账号或备份：从头对一遍，两边合在一起，不删任何一篇 */
       this.state = emptyState();
@@ -251,6 +254,19 @@ export default class NoteBackupPlugin extends Plugin {
   }
 
   /* ---------- 已有的备份 ---------- */
+
+  /* 打不上(组织仓库、没有管理权限)时，这次启动不再试，不每轮多发请求 */
+  private markTried = false;
+  /** 同步成功后给接上的仓库打一次标签；已经接上的老用户升级后也会补上 */
+  private async markOnce() {
+    const a = this.settings.account;
+    if (!a || a.marked || this.markTried) return;
+    this.markTried = true;
+    if (!(await markBackup(this.api(), a.owner, a.repo))) return;
+    if (this.settings.account !== a) return;
+    a.marked = true;
+    await this.saveSettings();
+  }
 
   /** 笔记库里 .git 记着的仓库地址(用过 Obsidian Git 之类的才有)；手机上一般没有 */
   async readGitConfig(): Promise<string | null> {
@@ -396,6 +412,7 @@ export default class NoteBackupPlugin extends Plugin {
       this.stopper = null;
       this.problem = null;
       await this.saveState();
+      await this.markOnce();
       if (r.clashes.length) new Notice(`${r.clashes.length} 篇两边都改了，先用了较新的版本。点状态栏的黄点处理`);
       if (r.skipped.length) console.warn("笔记备份：太大没备份", r.skipped);
       if (r.stale) console.warn("笔记备份：读到的云端还是推之前的旧样子，这一轮不写，下一轮再对");

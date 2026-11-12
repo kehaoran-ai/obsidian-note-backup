@@ -1,11 +1,11 @@
 /**
  * [INPUT]: core 的 Engine / SyncLog，fakes 的内存笔记库与云端
- * [OUTPUT]: 同步引擎的行为测试：备份、取回、冲突三层、第二台设备合并、删除、我和 AI 拆条、抢先备份重试
+ * [OUTPUT]: 同步引擎的行为测试：备份、取回、冲突三层、第二台设备合并、删除、我和 AI 拆条、抢先备份重试、取回内容不完整时不写
  * [POS]: 单测主战场，对应任务卡的交付目标 2、3
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 import { beforeEach, describe, expect, it } from "vitest";
-import { Engine } from "../../src/core/engine";
+import { BadDownload, Engine } from "../../src/core/engine";
 import { SyncLog } from "../../src/core/log";
 import { emptyState, type Who } from "../../src/core/types";
 import { MemLocal, MemRemote } from "./fakes";
@@ -57,6 +57,21 @@ describe("备份与取回", () => {
     /* a 读到了 b 的记录，谁改的、哪台设备都在 */
     const v = a.log.versions("周计划.md")[0];
     expect(v).toMatchObject({ who: "me", dev: "iPhone", s: "+ 练背" });
+  });
+
+  it("取回时收到的内容和云端对不上(网络层弄丢了内容)：报错，不写成空笔记；下次收全了照常写", async () => {
+    const a = device("Mac");
+    const b = device("iPhone", "me");
+    a.local.put("日记/周计划.md", "# 周计划\n- 练腿");
+    await a.engine.sync();
+    const real = remote.readBlob.bind(remote);
+    remote.readBlob = async () => new Uint8Array(0);
+    await expect(b.engine.sync()).rejects.toBeInstanceOf(BadDownload);
+    expect(b.local.text("日记/周计划.md")).toBeUndefined();
+    remote.readBlob = real;
+    const r = await b.engine.sync();
+    expect(r.down).toEqual(["日记/周计划.md"]);
+    expect(b.local.text("日记/周计划.md")).toBe("# 周计划\n- 练腿");
   });
 
   it("没有改动时不做新的备份", async () => {
